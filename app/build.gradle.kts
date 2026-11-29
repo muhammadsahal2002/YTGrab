@@ -13,8 +13,8 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
-        // The maintained FFmpeg build only ships arm64-v8a
-        ndk { abiFilters += "arm64-v8a" }
+        // 32-bit ARM (also runs on 64-bit ARM phones)
+        ndk { abiFilters += "armeabi-v7a" }
     }
 
     compileOptions {
@@ -42,7 +42,8 @@ dependencies {
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
-    implementation("dev.ffmpegkit-maintained:ffmpeg:8.1.7")
+    implementation("com.moizhassan.ffmpeg:ffmpeg-kit-16kb:6.1.1")
+    implementation("com.arthenica:smart-exception-java:0.2.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
