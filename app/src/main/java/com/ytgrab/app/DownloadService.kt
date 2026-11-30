@@ -49,20 +49,23 @@ class DownloadService : Service() {
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else startForeground(NOTIF_ID, n)
 
+        val dl = Pending.job
+        if (dl == null) {
+            DownloadState.running = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ytgrab:download")
             .apply { acquire(3 * 60 * 60 * 1000L) }
-
-        val url = intent?.getStringExtra("url") ?: ""
-        val start = intent?.getStringExtra("start") ?: ""
-        val skip = intent?.getStringExtra("skip") ?: ""
-        val cookies = intent?.getBooleanExtra("cookies", true) ?: true
 
         DownloadState.running = true
         job = scope.launch {
             var summary = "Stopped"
             try {
-                summary = Engine.run(applicationContext, url, start, skip, cookies) { text, pct -> update(text, pct) }
+                summary = Engine.run(applicationContext, dl) { text, pct -> update(text, pct) }
             } catch (e: CancellationException) {
                 summary = "Cancelled"
                 DownloadState.log("Cancelled")
@@ -70,6 +73,7 @@ class DownloadService : Service() {
                 summary = "Error: ${e.message}"
                 DownloadState.log("Error: " + e.stackTraceToString().take(800))
             } finally {
+                Pending.job = null
                 DownloadState.running = false
                 DownloadState.status = summary
                 DownloadState.progress = 0
