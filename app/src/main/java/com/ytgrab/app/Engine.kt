@@ -135,6 +135,18 @@ object Engine {
         return if (x > 4000) x / 1000 else x
     }
 
+    private fun isAac(a: AudioStream): Boolean =
+        (a.codec ?: "").startsWith("mp4a") || a.format?.suffix == "m4a"
+
+    private fun sameTrack(a: AudioStream, b: AudioStream): Boolean =
+        a.audioLocale?.language == b.audioLocale?.language && a.audioTrackType != AudioTrackType.DESCRIPTIVE
+
+    private fun aacFor(info: StreamInfo, s: AudioStream): AudioStream? =
+        info.audioStreams.filter { it.isUrl && isAac(it) && sameTrack(it, s) }.maxByOrNull { kbps(it) }
+
+    private fun opusFor(info: StreamInfo, s: AudioStream): AudioStream? =
+        info.audioStreams.filter { it.isUrl && !isAac(it) && sameTrack(it, s) }.maxByOrNull { kbps(it) }
+
     private fun famOf(s: VideoStream): String {
         val c = s.codec ?: ""
         return when {
@@ -178,13 +190,15 @@ object Engine {
 
     // =================================================================== download job
 
+    private var notifyHolder: (String, Int) -> Unit = { _, _ -> }
+
     suspend fun run(ctx: Context, job: DlJob, notify: (String, Int) -> Unit): String {
         cancelled = false
         notifyHolder = notify
         val cookies = initExtractor(job.useCookies)
         if (job.useCookies) log(if (cookies != null) "Cookies loaded (${cookies.size})" else "No usable cookies.txt - continuing without")
 
-        val outDir = File(BASE_DIR, job.folder)
+        val outDir = File(job.outDir)
         outDir.mkdirs()
         if (!outDir.isDirectory || !outDir.canWrite()) {
             log("Cannot write to $outDir - grant 'All files access' to the app")
@@ -230,26 +244,35 @@ object Engine {
             log("Could not read video: ${e.message ?: e.javaClass.simpleName}")
             return false
         })
-        log("Title: ${info.name}")
+        val title = o.titleOverride?.takeIf { it.isNotBlank() } ?: info.name
+        val artist = o.artistOverride?.takeIf { it.isNotBlank() } ?: info.uploaderName
+        log("Title: $title")
         val prefix = if (item.number > 0) "%02d - ".format(item.number) else ""
-        val base = prefix + safeFileName(info.name)
-        return if (o.audioOnly) downloadAudio(ctx, info, outDir, base, o, notify)
-        else downloadVideo(ctx, info, outDir, base, o, notify)
+        val base = prefix + safeFileName(title)
+        return if (o.audioOnly) downloadAudio(ctx, info, outDir, base, title, artist, o, notify)
+        else downloadVideo(ctx, info, outDir, base, title, artist, o, notify)
     }
 
     // ------------------------------------------------------------------ video
 
     private suspend fun downloadVideo(
-        ctx: Context, info: StreamInfo, outDir: File, base: String, o: DlOptions, notify: (String, Int) -> Unit
+        ctx: Context, info: StreamInfo, outDir: File, base: String, title: String, artist: String?,
+        o: DlOptions, notify: (String, Int) -> Unit
     ): Boolean {
         val v = o.video ?: autoVideo(info, o.maxHeight)
         if (v == null) { log("No suitable video stream found"); return false }
-        val audios = if (v.isVideoOnly) selectAudios(info, o) else emptyList()
+        var audios = if (v.isVideoOnly) selectAudios(info, o) else emptyList()
+
+        val wantMp4 = o.container == "mp4"
+        if (wantMp4) audios = audios.map { if (isAac(it)) it else (aacFor(info, it) ?: it) }
+        val mp4Possible = wantMp4 && audios.all { isAac(it) }
+        if (wantMp4 && !mp4Possible) log("MP4 needs AAC audio, none available - using MKV")
+
         log("Video: ${v.height}p ${v.codec ?: ""}  |  Audio tracks: ${audios.size}" +
             audios.joinToString(prefix = " (", postfix = ")") { it.audioLocale?.language ?: "default" })
 
-        val finalFile = File(outDir, "$base.mkv")
-        if (finalFile.exists()) { log("Already downloaded - skipping"); return true }
+        val wantExt = if (mp4Possible) "mp4" else "mkv"
+        if (File(outDir, "$base.$wantExt").exists()) { log("Already downloaded - skipping"); return true }
 
         val work = File(ctx.cacheDir, "job_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
@@ -265,30 +288,42 @@ object Engine {
             val metaFile = if (o.chapters) buildMeta(info, work) else null
             log("Extras: cover=${cover != null} subs=${subFile != null} chapters=${metaFile != null}")
 
-            DownloadState.status = "Merging…"; DownloadState.progress = -1; notify("Merging…", -1)
-            val muxed = File(work, "out.mkv")
+            DownloadState.status = "Merging…"; DownloadState.progress = -1; notifyHolder("Merging…", -1)
             val audioFiles = parts.drop(1).map { it.file }
+            var produced: File? = null
 
-            fun attempt(extras: Boolean): Boolean {
-                muxed.delete()
+            fun attempt(extras: Boolean, mp4: Boolean): Boolean {
+                val outFile = File(work, if (mp4) "out.mp4" else "out.mkv")
+                outFile.delete()
                 val a = mutableListOf("-y", "-hide_banner", "-loglevel", "error", "-i", parts[0].file.path)
                 var idx = 1
                 val audioIdx = mutableListOf<Int>()
                 for (af in audioFiles) { a += listOf("-i", af.path); audioIdx += idx++ }
                 var subIdx = -1
                 var metaIdx = -1
+                var coverIdx = -1
                 if (extras && subFile != null) { a += listOf("-i", subFile.path); subIdx = idx++ }
                 if (extras && metaFile != null) { a += listOf("-f", "ffmetadata", "-i", metaFile.path); metaIdx = idx++ }
-                if (extras && cover != null) a += listOf("-attach", cover.file.path)
+                val useCover = extras && cover != null && (!mp4 || cover.ext == "jpg" || cover.ext == "jpeg" || cover.ext == "png")
+                if (useCover && cover != null) {
+                    if (mp4) { a += listOf("-i", cover.file.path); coverIdx = idx++ }
+                    else a += listOf("-attach", cover.file.path)
+                }
 
                 if (v.isVideoOnly) {
                     a += listOf("-map", "0:v:0")
                     audioIdx.forEach { a += listOf("-map", "$it:a:0") }
                 } else a += listOf("-map", "0")
                 if (subIdx >= 0) a += listOf("-map", "$subIdx:s:0")
+                if (coverIdx >= 0) a += listOf("-map", "$coverIdx:v")
                 a += listOf("-map_chapters", if (metaIdx >= 0) "$metaIdx" else "-1")
-                a += listOf("-map_metadata", "-1", "-c", "copy", "-metadata", "title=${info.name}")
-
+                a += listOf("-map_metadata", "-1", "-c", "copy")
+                if (subIdx >= 0 && mp4) a += listOf("-c:s", "mov_text")
+                if (coverIdx >= 0) a += listOf("-disposition:v:1", "attached_pic")
+                if (o.metadata) {
+                    a += listOf("-metadata", "title=$title")
+                    if (!artist.isNullOrBlank()) a += listOf("-metadata", "artist=$artist")
+                }
                 audios.forEachIndexed { j, s ->
                     val loc = s.audioLocale
                     if (loc != null) {
@@ -298,19 +333,28 @@ object Engine {
                     }
                 }
                 if (subIdx >= 0) a += listOf("-metadata:s:s:0", "language=eng")
-                if (extras && cover != null) {
+                if (useCover && !mp4 && cover != null) {
                     a += listOf("-metadata:s:t:0", "mimetype=${cover.mime}", "-metadata:s:t:0", "filename=cover.${cover.ext}")
                 }
-                a += muxed.path
-                return ffmpeg(a)
+                a += outFile.path
+                val ok = ffmpeg(a)
+                if (ok) produced = outFile
+                return ok
             }
 
-            var ok = attempt(true)
-            if (!ok) { log("Retrying without subtitles/cover/chapters…"); ok = attempt(false) }
-            if (!ok) { log("Merge failed"); return false }
+            val plan = if (mp4Possible) listOf(true to true, false to true, true to false, false to false)
+            else listOf(true to false, false to false)
+            var ok = false
+            for ((n, step) in plan.withIndex()) {
+                if (n > 0) log("Retrying with fewer extras" + (if (!step.second && mp4Possible) " / MKV" else "") + "…")
+                if (attempt(step.first, step.second)) { ok = true; break }
+            }
+            val merged = produced
+            if (!ok || merged == null) { log("Merge failed"); return false }
+            val mp4Used = merged.name.endsWith(".mp4")
 
-            val result = applyTrim(muxed, work, "mkv", o, info, false, cover, notify)
-            return saveTo(result, finalFile)
+            val result = applyTrim(merged, work, if (mp4Used) "mp4" else "mkv", o, info, false, cover, mp4Used, notify)
+            return saveTo(result, File(outDir, "$base." + (if (mp4Used) "mp4" else "mkv")))
         } finally {
             work.deleteRecursively()
         }
@@ -319,16 +363,22 @@ object Engine {
     // ------------------------------------------------------------------ audio only
 
     private suspend fun downloadAudio(
-        ctx: Context, info: StreamInfo, outDir: File, base: String, o: DlOptions, notify: (String, Int) -> Unit
+        ctx: Context, info: StreamInfo, outDir: File, base: String, title: String, artist: String?,
+        o: DlOptions, notify: (String, Int) -> Unit
     ): Boolean {
-        val a = selectAudios(info, o).firstOrNull()
-        if (a == null) { log("No audio stream found"); return false }
-        val aac = (a.codec ?: "").startsWith("mp4a") || a.format?.suffix == "m4a"
+        val first = selectAudios(info, o).firstOrNull() ?: run { log("No audio stream found"); return false }
+        val a: AudioStream = when (o.container) {
+            "m4a" -> if (isAac(first)) first else (aacFor(info, first) ?: first)
+            "opus" -> if (!isAac(first)) first else (opusFor(info, first) ?: first)
+            else -> first
+        }
+        val aac = isAac(a)
+        if (o.container == "m4a" && !aac) log("No AAC stream available - saving as opus")
+        if (o.container == "opus" && aac) log("No Opus stream available - saving as m4a")
         val ext = if (aac) "m4a" else "opus"
         log("Audio: ${audioLabel(a)}  ->  .$ext")
 
-        val finalFile = File(outDir, "$base.$ext")
-        if (finalFile.exists()) { log("Already downloaded - skipping"); return true }
+        if (File(outDir, "$base.$ext").exists()) { log("Already downloaded - skipping"); return true }
 
         val work = File(ctx.cacheDir, "job_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
@@ -338,12 +388,12 @@ object Engine {
 
             // cover + chapters only for m4a (ogg/opus has no simple equivalent)
             val rawCover = if (o.cover && aac) fetchCover(info, work) else null
-            val cover: Cover? = if (rawCover != null && rawCover.ext in listOf("jpg", "jpeg", "png")) rawCover
+            val cover: Cover? = if (rawCover != null && (rawCover.ext == "jpg" || rawCover.ext == "jpeg" || rawCover.ext == "png")) rawCover
             else { if (rawCover != null) log("Cover skipped (format ${rawCover.ext})"); null }
             val metaFile = if (o.chapters && aac) buildMeta(info, work) else null
             log("Extras: cover=${cover != null} chapters=${metaFile != null}")
 
-            DownloadState.status = "Converting…"; DownloadState.progress = -1; notify("Converting…", -1)
+            DownloadState.status = "Converting…"; DownloadState.progress = -1; notifyHolder("Converting…", -1)
             val out = File(work, "out.$ext")
 
             fun attempt(extras: Boolean): Boolean {
@@ -359,9 +409,10 @@ object Engine {
                 c += listOf("-map_chapters", if (metaIdx >= 0) "$metaIdx" else "-1")
                 c += listOf("-map_metadata", "-1", "-c", "copy")
                 if (coverIdx >= 0) c += listOf("-disposition:v:0", "attached_pic")
-                c += listOf("-metadata", "title=${info.name}")
-                val artist = info.uploaderName
-                if (!artist.isNullOrBlank()) c += listOf("-metadata", "artist=$artist")
+                if (o.metadata) {
+                    c += listOf("-metadata", "title=$title")
+                    if (!artist.isNullOrBlank()) c += listOf("-metadata", "artist=$artist")
+                }
                 c += out.path
                 return ffmpeg(c)
             }
@@ -370,8 +421,8 @@ object Engine {
             if (!ok) { log("Retrying without cover/chapters…"); ok = attempt(false) }
             if (!ok) { log("Convert failed"); return false }
 
-            val result = applyTrim(out, work, ext, o, info, true, cover, notify)
-            return saveTo(result, finalFile)
+            val result = applyTrim(out, work, ext, o, info, true, cover, false, notify)
+            return saveTo(result, File(outDir, "$base.$ext"))
         } finally {
             work.deleteRecursively()
         }
@@ -393,9 +444,6 @@ object Engine {
         }
     }
 
-    // notify callback is passed once per job through run(); keep a reference for Tracker
-    private var notifyHolder: (String, Int) -> Unit = { _, _ -> }
-
     private fun saveTo(result: File, finalFile: File): Boolean {
         return try {
             result.copyTo(finalFile, overwrite = true)
@@ -409,7 +457,7 @@ object Engine {
 
     private fun applyTrim(
         src: File, work: File, ext: String, o: DlOptions, info: StreamInfo,
-        audioOnly: Boolean, cover: Cover?, notify: (String, Int) -> Unit
+        audioOnly: Boolean, cover: Cover?, mp4: Boolean, notify: (String, Int) -> Unit
     ): File {
         if (o.startStr.isBlank() && o.skipSec <= 0) { log("No trimming requested"); return src }
         val dur = info.duration.toDouble()
@@ -420,13 +468,16 @@ object Engine {
         DownloadState.status = "Trimming…"; DownloadState.progress = -1; notify("Trimming…", -1)
         log("Trimming: ${fmtTime(start)} → ${fmtTime(end)}")
         val dst = File(work, "trimmed.$ext")
-        var ok = trimCmd(src, dst, start, end, audioOnly, cover, true)
-        if (!ok) ok = trimCmd(src, dst, start, end, audioOnly, cover, false)
+        var ok = trimCmd(src, dst, start, end, audioOnly, cover, mp4, true)
+        if (!ok) ok = trimCmd(src, dst, start, end, audioOnly, cover, mp4, false)
         return if (ok) { log("Trimmed version will replace original"); dst }
         else { log("Trim failed - keeping untrimmed"); src }
     }
 
-    private fun trimCmd(src: File, dst: File, start: Double, end: Double, audioOnly: Boolean, cover: Cover?, withCover: Boolean): Boolean {
+    private fun trimCmd(
+        src: File, dst: File, start: Double, end: Double,
+        audioOnly: Boolean, cover: Cover?, mp4: Boolean, withCover: Boolean
+    ): Boolean {
         dst.delete()
         val t = mutableListOf(
             "-y", "-hide_banner", "-loglevel", "error", "-i", src.path,
@@ -436,6 +487,8 @@ object Engine {
             t += listOf("-map", "0:a:0")
             if (withCover) t += listOf("-map", "0:v?")
             t += listOf("-map_chapters", "0")
+        } else if (mp4) {
+            t += listOf("-map", if (withCover) "0:v" else "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map_chapters", "0")
         } else {
             t += listOf("-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map_chapters", "0")
             if (withCover && cover != null) {
@@ -454,7 +507,7 @@ object Engine {
         val img = info.thumbnails.maxByOrNull { it.height } ?: return null
         return try {
             val raw = img.url.substringBefore('?').substringAfterLast('.', "jpg").lowercase()
-            val ext = if (raw in listOf("jpg", "jpeg", "png", "webp")) raw else "jpg"
+            val ext = if (raw == "jpg" || raw == "jpeg" || raw == "png" || raw == "webp") raw else "jpg"
             val f = File(work, "cover.$ext")
             Net.fetchToFile(img.url, f)
             Cover(f, ext)
