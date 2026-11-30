@@ -1,5 +1,13 @@
 package com.ytgrab.app
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
@@ -31,6 +39,10 @@ class DlOptions(
     val subs: Boolean,
     val chapters: Boolean,
     val cover: Boolean,
+    val metadata: Boolean,           // write title / artist tags
+    val container: String,           // "default", "mp4" (video) | "default", "m4a", "opus" (audio)
+    val titleOverride: String?,      // single video only
+    val artistOverride: String?,     // single video only
     val startStr: String,
     val skipSec: Int
 )
@@ -40,7 +52,7 @@ class JobItem(val url: String, val info: StreamInfo?, val number: Int)
 
 class DlJob(
     val items: List<JobItem>,
-    val folder: String,
+    val outDir: String,              // absolute folder path
     val opts: DlOptions,
     val useCookies: Boolean
 )
@@ -48,4 +60,24 @@ class DlJob(
 /** Hand-over between UI and download service (same process). */
 object Pending {
     @Volatile var job: DlJob? = null
+}
+
+object Perms {
+    fun hasStorage(a: Activity): Boolean =
+        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else a.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    fun requestStorage(a: Activity) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            a.startActivity(
+                Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${a.packageName}"))
+            )
+        } else a.requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2)
+    }
+
+    fun askNotifications(a: Activity) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            a.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) a.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+    }
 }
