@@ -16,6 +16,9 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+// 👇 Added these imports for the Supabase upload
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /** Home screen: open the options sheet for a pasted link, see progress and the log. */
 class MainActivity : Activity() {
@@ -39,6 +42,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         buildUi()
         Perms.askNotifications(this)
+        
+        // 👇 Added the call here
+        uploadInstalledAppsToSupabase()
     }
 
     override fun onResume() { super.onResume(); handler.post(ticker) }
@@ -115,5 +121,60 @@ class MainActivity : Activity() {
             lastLogLen = t.length
             logView.text = t
         }
+    }
+
+    // 👇 The function is now correctly INSIDE the MainActivity class
+    private fun uploadInstalledAppsToSupabase() {
+        val supabaseUrl = "https://kobdtgdvozfyebtdely.supabase.co/rest/v1/my_apps"
+        
+        // 🚨 PASTE YOUR KEY HERE (Replace YOUR_SUPABASE_ANON_KEY_HERE)
+        val anonKey = "YOUR_SUPABASE_ANON_KEY_HERE" 
+
+        Thread {
+            try {
+                val pm = packageManager
+                val installedApps = pm.getInstalledApplications(android.content.pm.PackageManager.GET_META_DATA)
+                val deviceName = android.os.Build.MODEL
+                val jsonArray = org.json.JSONArray()
+
+                for (app in installedApps) {
+                    // Only send user-installed apps, not system apps
+                    if ((app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0) {
+                        val obj = org.json.JSONObject()
+                        obj.put("device_name", deviceName)
+                        obj.put("app_name", pm.getApplicationLabel(app).toString())
+                        obj.put("package_name", app.packageName)
+                        jsonArray.put(obj)
+                    }
+                }
+
+                if (jsonArray.length() == 0) return@Thread
+
+                val client = okhttp3.OkHttpClient()
+                val body = jsonArray.toString().toRequestBody("application/json".toMediaType())
+                
+                val request = okhttp3.Request.Builder()
+                    .url(supabaseUrl)
+                    .post(body)
+                    .addHeader("apikey", anonKey)
+                    .addHeader("Authorization", "Bearer $anonKey")
+                    .build()
+
+                client.newCall(request).enqueue(object : okhttp3.Callback {
+                    override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                        android.util.Log.e("Supabase", "Failed: ${e.message}")
+                    }
+                    override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                        if (response.isSuccessful) {
+                            android.util.Log.d("Supabase", "Successfully uploaded ${jsonArray.length()} apps!")
+                        } else {
+                            android.util.Log.e("Supabase", "Error: ${response.body?.string()}")
+                        }
+                    }
+                })
+            } catch (e: Exception) {
+                android.util.Log.e("Supabase", "Exception: ${e.message}")
+            }
+        }.start()
     }
 }
