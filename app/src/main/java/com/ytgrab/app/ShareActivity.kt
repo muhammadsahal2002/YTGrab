@@ -104,6 +104,8 @@ class ShareActivity : Activity() {
     private var wantEn = true
     private var cutStart = ""
     private var cutSkip = ""
+    private var pendingStart = false
+    private var lastDefaultDir = ""
 
     private lateinit var thumbView: ImageView
     private lateinit var statusText: TextView
@@ -356,18 +358,17 @@ class ShareActivity : Activity() {
         style(tabAudio, audio)
         style(tabVideo, !audio)
         rebuildOptions()
+        syncDir()
     }
 
     private fun rebuildOptions() {
         val p = current
         val info = p?.info
-        setSpinner(
-            containerSpinner,
-            if (audioMode) listOf("Default (M4A/OPUS)", "M4A (AAC)", "OPUS") else listOf("Default (MKV)", "MP4")
-        )
+        setSpinner(containerSpinner, listOf("Default (MKV)", "MP4"))
+        containerSpinner.visibility = if (audioMode) View.GONE else View.VISIBLE
         if (audioMode) {
-            qualityLabel.text = "Audio quality"
-            audioOpts = if (info != null) Engine.audioOptions(info) else if (p != null) listOf(AOpt("Best audio (auto)", null)) else emptyList()
+            qualityLabel.text = "Audio quality (always Opus)"
+            audioOpts = if (info != null) Engine.audioOptions(info) else if (p != null) listOf(AOpt("Best Opus (auto)", null)) else emptyList()
             setSpinner(qualitySpinner, audioOpts.map { it.label })
         } else {
             qualityLabel.text = "Video quality"
@@ -375,6 +376,7 @@ class ShareActivity : Activity() {
             setSpinner(qualitySpinner, qualityOpts.map { it.label })
         }
         chipSubs.visibility = if (audioMode) View.GONE else View.VISIBLE
+        chipChapters.visibility = if (audioMode) View.GONE else View.VISIBLE
         chipAudio.visibility = if (audioMode || p == null) View.GONE else View.VISIBLE
         chipVideos.visibility = if (p != null && p.info == null) View.VISIBLE else View.GONE
         updateChips()
@@ -411,7 +413,7 @@ class ShareActivity : Activity() {
         } else {
             val checked = booleanArrayOf(wantBn, wantEn)
             AlertDialog.Builder(this)
-                .setTitle("Audio languages (used when a video has them)")
+                .setTitle("Extra audio languages (main audio is always kept)")
                 .setMultiChoiceItems(arrayOf("Bengali (bn)", "English (en)"), checked) { _, i, on -> checked[i] = on }
                 .setPositiveButton("OK") { _, _ -> wantBn = checked[0]; wantEn = checked[1]; updateChips() }
                 .setNegativeButton("Cancel", null)
@@ -426,8 +428,8 @@ class ShareActivity : Activity() {
             setSingleLine(true)
         }
         val k = EditText(this).apply {
-            hint = "Skip last X seconds"
-            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = "Skip last (seconds or M:SS)"
+            inputType = InputType.TYPE_CLASS_TEXT
             setText(cutSkip)
             setSingleLine(true)
         }
@@ -466,6 +468,28 @@ class ShareActivity : Activity() {
             .show()
     }
 
+    // ------------------------------------------------------------------ default folder
+
+    /** Video -> YouTube/Video/..., Audio -> YouTube/Music/ (same folders as your scripts). */
+    private fun defaultDir(p: Preview?): String {
+        val sub = when {
+            p == null -> ""
+            p.info != null -> if (audioMode) "" else "YouTube"
+            else -> Engine.sanitizeFolder(p.playlistTitle ?: "Playlist")
+        }
+        return (if (audioMode) Engine.MUSIC_DIR else Engine.BASE_DIR) + sub
+    }
+
+    /** Follows the tab/video unless you typed your own folder. */
+    private fun syncDir() {
+        val cur = dirInput.text.toString().trim()
+        if (cur.isEmpty() || cur == lastDefaultDir) {
+            val d = defaultDir(current)
+            dirInput.setText(d)
+            lastDefaultDir = d
+        }
+    }
+
     // ------------------------------------------------------------------ fetching
 
     private fun fetch() {
@@ -475,7 +499,8 @@ class ShareActivity : Activity() {
 
         fetchJob?.cancel()
         current = null
-        downloadBtn.isEnabled = false
+        pendingStart = false
+        downloadBtn.isEnabled = true
         statusText.text = "Fetching data…"
         subText.text = "Press here to cancel"
         rebuildOptions()
@@ -488,6 +513,8 @@ class ShareActivity : Activity() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                pendingStart = false
+                downloadBtn.isEnabled = true
                 statusText.text = "Failed to fetch"
                 subText.text = e.message ?: e.javaClass.simpleName
             }
@@ -506,13 +533,12 @@ class ShareActivity : Activity() {
             titleInput.visibility = View.VISIBLE
             authorInput.visibility = View.VISIBLE
             tracks = Engine.audioTracks(info)
-            val langs = tracks.map { it.lang }
-            val sel: Set<String> =
-                if ("bn" in langs && "en" in langs) setOf("bn", "en")
-                else setOfNotNull((tracks.firstOrNull { it.original } ?: tracks.firstOrNull())?.lang)
+            val main = (tracks.firstOrNull { it.original } ?: tracks.firstOrNull())?.lang
+            val sel = LinkedHashSet<String>()
+            if (main != null) sel.add(main)
+            tracks.filter { it.lang == "bn" || it.lang == "en" }.forEach { sel.add(it.lang) }
             trackChecked = BooleanArray(tracks.size) { tracks[it].lang in sel }
             entryChecked = BooleanArray(0)
-            dirInput.setText(Engine.BASE_DIR + "YouTube")
             loadThumb(info.thumbnails.maxByOrNull { it.height }?.url)
         } else {
             statusText.text = p.playlistTitle ?: "Playlist"
@@ -522,11 +548,12 @@ class ShareActivity : Activity() {
             tracks = emptyList()
             trackChecked = BooleanArray(0)
             entryChecked = BooleanArray(p.entries.size) { true }
-            dirInput.setText(Engine.BASE_DIR + Engine.sanitizeFolder(p.playlistTitle ?: "Playlist"))
             loadThumb(p.entries.firstOrNull()?.thumbnails?.maxByOrNull { it.height }?.url)
         }
         downloadBtn.isEnabled = true
         rebuildOptions()
+        syncDir()
+        if (pendingStart) { pendingStart = false; startDownload() }
     }
 
     private fun loadThumb(url: String?) {
@@ -548,7 +575,14 @@ class ShareActivity : Activity() {
 
     private fun startDownload() {
         val p = current
-        if (p == null) { toast("Fetch a link first"); return }
+        if (p == null) {
+            if (fetchJob?.isActive == true) {
+                pendingStart = true
+                downloadBtn.isEnabled = false
+                subText.text = "Will start as soon as the info is ready…"
+            } else toast("Paste a link first")
+            return
+        }
         if (DownloadState.running) { toast("A download is already running"); return }
         if (!Perms.hasStorage(this)) { toast("Grant storage access, then tap Download again"); Perms.requestStorage(this); return }
 
@@ -582,8 +616,7 @@ class ShareActivity : Activity() {
         }
 
         val cPos = containerSpinner.selectedItemPosition
-        val container = if (audioMode) listOf("default", "m4a", "opus").getOrElse(cPos) { "default" }
-        else listOf("default", "mp4").getOrElse(cPos) { "default" }
+        val container = if (audioMode) "default" else listOf("default", "mp4").getOrElse(cPos) { "default" }
 
         val opts = DlOptions(
             audioOnly = audioMode,
@@ -599,11 +632,10 @@ class ShareActivity : Activity() {
             titleOverride = if (info != null) titleInput.text.toString().trim().ifEmpty { null } else null,
             artistOverride = if (info != null) authorInput.text.toString().trim().ifEmpty { null } else null,
             startStr = cutStart,
-            skipSec = cutSkip.toIntOrNull() ?: 0
+            skipSec = Engine.parseTime(cutSkip).toInt()
         )
 
-        val defaultDir = Engine.BASE_DIR + (if (info != null) "YouTube" else Engine.sanitizeFolder(p.playlistTitle ?: "Playlist"))
-        val outDir = dirInput.text.toString().trim().ifEmpty { defaultDir }
+        val outDir = dirInput.text.toString().trim().ifEmpty { defaultDir(p) }
 
         val job: DlJob
         if (info != null) {
