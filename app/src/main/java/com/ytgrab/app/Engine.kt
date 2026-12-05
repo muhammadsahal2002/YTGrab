@@ -1,12 +1,15 @@
 package com.ytgrab.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.Request
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
@@ -18,6 +21,8 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.SubtitlesStream
 import org.schabi.newpipe.extractor.stream.VideoStream
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -28,6 +33,7 @@ import kotlin.math.max
 object Engine {
     const val BASE_DIR = "/storage/emulated/0/YouTube/Video/"
     const val COOKIES_FILE = "/storage/emulated/0/YouTube/Cookies/cookies.txt"
+    const val MUSIC_DIR = "/storage/emulated/0/YouTube/Music/"
 
     @Volatile var cancelled = false
 
@@ -98,11 +104,10 @@ object Engine {
     }
 
     fun audioOptions(info: StreamInfo): List<AOpt> {
-        val out = mutableListOf(AOpt("Best audio (auto)", null))
-        info.audioStreams
-            .filter { it.isUrl && it.audioTrackType != AudioTrackType.DESCRIPTIVE }
-            .sortedByDescending { kbps(it) }
-            .forEach { out += AOpt(audioLabel(it), it) }
+        val out = mutableListOf(AOpt("Best Opus (auto)", null))
+        val all = info.audioStreams.filter { it.isUrl && it.audioTrackType != AudioTrackType.DESCRIPTIVE }
+        val opus = all.filter { !isAac(it) }.ifEmpty { all }
+        opus.sortedByDescending { kbps(it) }.forEach { out += AOpt(audioLabel(it), it) }
         return out
     }
 
@@ -249,7 +254,7 @@ object Engine {
         log("Title: $title")
         val prefix = if (item.number > 0) "%02d - ".format(item.number) else ""
         val base = prefix + safeFileName(title)
-        return if (o.audioOnly) downloadAudio(ctx, info, outDir, base, title, artist, o, notify)
+        return if (o.audioOnly) downloadAudio(ctx, info, outDir, base, title, artist, item.url, o, notify)
         else downloadVideo(ctx, info, outDir, base, title, artist, o, notify)
     }
 
@@ -360,72 +365,152 @@ object Engine {
         }
     }
 
-    // ------------------------------------------------------------------ audio only
+    // ------------------------------------------------------------------ audio (always Opus + cover, like audio.py)
+
+    private class JpegCover(val bytes: ByteArray, val w: Int, val h: Int)
 
     private suspend fun downloadAudio(
         ctx: Context, info: StreamInfo, outDir: File, base: String, title: String, artist: String?,
-        o: DlOptions, notify: (String, Int) -> Unit
+        srcUrl: String, o: DlOptions, notify: (String, Int) -> Unit
     ): Boolean {
-        val first = selectAudios(info, o).firstOrNull() ?: run { log("No audio stream found"); return false }
-        val a: AudioStream = when (o.container) {
-            "m4a" -> if (isAac(first)) first else (aacFor(info, first) ?: first)
-            "opus" -> if (!isAac(first)) first else (opusFor(info, first) ?: first)
-            else -> first
-        }
-        val aac = isAac(a)
-        if (o.container == "m4a" && !aac) log("No AAC stream available - saving as opus")
-        if (o.container == "opus" && aac) log("No Opus stream available - saving as m4a")
-        val ext = if (aac) "m4a" else "opus"
-        log("Audio: ${audioLabel(a)}  ->  .$ext")
+        val a = pickOpus(info, o)
+        if (a == null) { log("No audio stream found"); return false }
+        val srcIsOpus = !isAac(a)
+        log("Audio: ${audioLabel(a)}" + if (srcIsOpus) "  (Opus, copied without re-encoding)" else "  (will be converted to Opus)")
 
-        if (File(outDir, "$base.$ext").exists()) { log("Already downloaded - skipping"); return true }
+        if (File(outDir, "$base.opus").exists()) { log("Already downloaded - skipping"); return true }
+
+        // trimming: start time + "skip from end", same rules as audio.py
+        var start = 0.0
+        var length = 0.0
+        if (o.startStr.isNotBlank() || o.skipSec > 0) {
+            val dur = info.duration.toDouble()
+            if (dur > 0) {
+                start = parseTime(o.startStr)
+                val end = dur - o.skipSec
+                if (end <= start) { log("End time must be greater than start time"); return false }
+                length = end - start
+                log("Trimming: ${fmtTime(start)} → ${fmtTime(end)}")
+            } else log("Could not get duration - skipping trim")
+        }
+        val trimStart = start
+        val trimLength = length
 
         val work = File(ctx.cacheDir, "job_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
-            val src = File(work, "audio." + (a.format?.suffix ?: "m4a"))
+            val src = File(work, "audio." + (a.format?.suffix ?: "webm"))
             downloadParts(listOf(Part(a.content, src, lengthOf(a)))) { "Downloading audio…" }
             log("Download finished")
 
-            // cover + chapters only for m4a (ogg/opus has no simple equivalent)
-            val rawCover = if (o.cover && aac) fetchCover(info, work) else null
-            val cover: Cover? = if (rawCover != null && (rawCover.ext == "jpg" || rawCover.ext == "jpeg" || rawCover.ext == "png")) rawCover
-            else { if (rawCover != null) log("Cover skipped (format ${rawCover.ext})"); null }
-            val metaFile = if (o.chapters && aac) buildMeta(info, work) else null
-            log("Extras: cover=${cover != null} chapters=${metaFile != null}")
+            val cover = if (o.cover) fetchCoverJpeg(info) else null
+            val picture = if (cover != null) pictureBlock(cover.bytes, cover.w, cover.h) else null
+            log("Extras: cover=${picture != null}")
 
             DownloadState.status = "Converting…"; DownloadState.progress = -1; notifyHolder("Converting…", -1)
-            val out = File(work, "out.$ext")
 
-            fun attempt(extras: Boolean): Boolean {
+            fun encode(codec: List<String>, ext: String, withPicture: Boolean): File? {
+                val out = File(work, "out.$ext")
                 out.delete()
-                val c = mutableListOf("-y", "-hide_banner", "-loglevel", "error", "-i", src.path)
-                var idx = 1
-                var coverIdx = -1
-                var metaIdx = -1
-                if (extras && cover != null) { c += listOf("-i", cover.file.path); coverIdx = idx++ }
-                if (extras && metaFile != null) { c += listOf("-f", "ffmetadata", "-i", metaFile.path); metaIdx = idx++ }
-                c += listOf("-map", "0:a:0")
-                if (coverIdx >= 0) c += listOf("-map", "$coverIdx:v")
-                c += listOf("-map_chapters", if (metaIdx >= 0) "$metaIdx" else "-1")
-                c += listOf("-map_metadata", "-1", "-c", "copy")
-                if (coverIdx >= 0) c += listOf("-disposition:v:0", "attached_pic")
+                val c = mutableListOf("-y", "-hide_banner", "-loglevel", "error")
+                if (trimLength > 0) c += listOf("-ss", secs(trimStart))
+                c += listOf("-i", src.path)
+                if (trimLength > 0) c += listOf("-t", secs(trimLength))
+                c += listOf("-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1")
+                c += codec
                 if (o.metadata) {
                     c += listOf("-metadata", "title=$title")
                     if (!artist.isNullOrBlank()) c += listOf("-metadata", "artist=$artist")
+                    val y = yearOf(info)
+                    if (y.isNotEmpty()) c += listOf("-metadata", "date=$y")
+                    c += listOf("-metadata", "Source=$srcUrl")
                 }
+                if (withPicture && picture != null) c += listOf("-metadata", "METADATA_BLOCK_PICTURE=$picture")
                 c += out.path
-                return ffmpeg(c)
+                return if (ffmpeg(c)) out else null
             }
 
-            var ok = attempt(true)
-            if (!ok) { log("Retrying without cover/chapters…"); ok = attempt(false) }
-            if (!ok) { log("Convert failed"); return false }
-
-            val result = applyTrim(out, work, ext, o, info, true, cover, false, notify)
+            var result: File?
+            var ext = "opus"
+            if (srcIsOpus) {
+                val copy = listOf("-c:a", "copy")
+                result = encode(copy, "opus", true)
+                if (result == null && picture != null) { log("Retrying without cover…"); result = encode(copy, "opus", false) }
+            } else {
+                val libopus = listOf("-c:a", "libopus", "-b:a", "192k")
+                val native = listOf("-c:a", "opus", "-strict", "-2", "-b:a", "192k")
+                result = encode(libopus, "opus", true) ?: encode(libopus, "opus", false)
+                    ?: encode(native, "opus", true) ?: encode(native, "opus", false)
+                if (result == null) {
+                    log("No Opus encoder in this FFmpeg - keeping the original codec as .m4a")
+                    ext = "m4a"
+                    result = encode(listOf("-c:a", "copy"), "m4a", false)
+                }
+            }
+            if (result == null) { log("Convert failed"); return false }
             return saveTo(result, File(outDir, "$base.$ext"))
         } finally {
             work.deleteRecursively()
         }
+    }
+
+    /** Best Opus stream of the original track (or the exact one picked in the list). */
+    private fun pickOpus(info: StreamInfo, o: DlOptions): AudioStream? {
+        o.audios?.firstOrNull()?.let { return it }
+        val all = info.audioStreams.filter { it.isUrl && it.audioTrackType != AudioTrackType.DESCRIPTIVE }
+        val originals = all.filter { it.audioTrackType == AudioTrackType.ORIGINAL }
+        val pool = if (originals.isNotEmpty()) originals else all
+        return pool.filter { !isAac(it) }.maxByOrNull { kbps(it) }
+            ?: all.filter { !isAac(it) }.maxByOrNull { kbps(it) }
+            ?: pool.maxByOrNull { kbps(it) }
+    }
+
+    private fun yearOf(info: StreamInfo): String =
+        Regex("\\b(19|20)\\d{2}\\b").find(info.textualUploadDate ?: "")?.value ?: ""
+
+    /** Downloads the thumbnail and converts it to JPEG (like the PIL step in audio.py). */
+    private fun fetchCoverJpeg(info: StreamInfo): JpegCover? {
+        val imgs = info.thumbnails.sortedByDescending { it.height }.take(3)
+        for (img in imgs) {
+            try {
+                val req = Request.Builder().url(img.url).header("User-Agent", Net.UA_WEB).build()
+                val raw: ByteArray = Net.client.newCall(req).execute().use { r ->
+                    if (r.isSuccessful) r.body?.bytes() else null
+                } ?: continue
+                val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: continue
+                var q = 92
+                var bytes = ByteArray(0)
+                do {
+                    val bos = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, q, bos)
+                    bytes = bos.toByteArray()
+                    q -= 8
+                } while (bytes.size > 400_000 && q > 50)
+                return JpegCover(bytes, bmp.width, bmp.height)
+            } catch (e: Exception) {
+                log("Cover attempt failed: ${e.message}")
+            }
+        }
+        log("Cover skipped")
+        return null
+    }
+
+    /** FLAC "picture" block, base64 - the standard way to put cover art into Ogg Opus tags. */
+    private fun pictureBlock(jpeg: ByteArray, w: Int, h: Int): String {
+        val mime = "image/jpeg".toByteArray(Charsets.US_ASCII)
+        val bos = ByteArrayOutputStream()
+        val out = DataOutputStream(bos)
+        out.writeInt(3)              // front cover
+        out.writeInt(mime.size)
+        out.write(mime)
+        out.writeInt(0)              // description length
+        out.writeInt(w)
+        out.writeInt(h)
+        out.writeInt(24)             // colour depth
+        out.writeInt(0)              // indexed colours
+        out.writeInt(jpeg.size)
+        out.write(jpeg)
+        out.flush()
+        return android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP)
     }
 
     // ------------------------------------------------------------------ shared steps
@@ -558,10 +643,14 @@ object Engine {
     private fun selectAudios(info: StreamInfo, o: DlOptions): List<AudioStream> {
         o.audios?.let { if (it.isNotEmpty()) return it }
         val tracks = audioTracks(info)
-        val wanted = tracks.filter { it.lang.isNotEmpty() && it.lang in o.langs }
-        if (wanted.isNotEmpty()) return wanted.map { it.stream }
-        val pick = tracks.firstOrNull { it.original } ?: tracks.maxByOrNull { kbps(it.stream) }
-        return if (pick != null) listOf(pick.stream) else emptyList()
+        // main (original) audio first, then the wanted extra languages (bn / en) if the video has them
+        val main = tracks.firstOrNull { it.original } ?: tracks.maxByOrNull { kbps(it.stream) }
+        val out = ArrayList<AudioStream>()
+        if (main != null) out.add(main.stream)
+        for (t in tracks) {
+            if (t !== main && t.lang.isNotEmpty() && t.lang in o.langs) out.add(t.stream)
+        }
+        return out
     }
 
     private fun pickSubtitle(subs: List<SubtitlesStream>): SubtitlesStream? =
