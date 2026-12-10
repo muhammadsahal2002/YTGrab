@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,7 +26,11 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: YTGrab-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/*.apk YTGrab.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest YTGrab.apk --title "YTGrab (latest build)" --notes "Built from commit ${GITHUB_SHA::7}" --target "$GITHUB_SHA"
