@@ -39,7 +39,7 @@ android {
 
 dependencies {
     // Bump this version when YouTube breaks things (see releases on GitHub)
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.2")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
     implementation("com.moizhassan.ffmpeg:ffmpeg-kit-16kb:6.1.1")
