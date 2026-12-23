@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.Request
+import org.json.JSONArray
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
@@ -25,6 +26,8 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
+import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
@@ -268,7 +271,9 @@ object Engine {
         if (v == null) { log("No suitable video stream found"); return false }
         var audios = if (v.isVideoOnly) selectAudios(info, o) else emptyList()
 
-        val wantMp4 = o.container == "mp4"
+        val removeMode = o.sbMode == "remove"
+        if (removeMode && o.container == "mp4") log("SponsorBlock removal saves as MKV")
+        val wantMp4 = o.container == "mp4" && !removeMode
         if (wantMp4) audios = audios.map { if (isAac(it)) it else (aacFor(info, it) ?: it) }
         val mp4Possible = wantMp4 && audios.all { isAac(it) }
         if (wantMp4 && !mp4Possible) log("MP4 needs AAC audio, none available - using MKV")
@@ -290,7 +295,9 @@ object Engine {
 
             val cover = if (o.cover) fetchCover(info, work) else null
             val subFile = if (o.subs) fetchSubs(info, work) else null
-            val metaFile = if (o.chapters) buildMeta(info, work) else null
+            val sbSegs = if (o.sbMode != "off") fetchSponsorSegments(info, o.sbCategories) else emptyList()
+            val metaFile = if (o.chapters || (o.sbMode == "mark" && sbSegs.isNotEmpty()))
+                buildMeta(info, work, if (o.sbMode == "mark") sbSegs else emptyList()) else null
             log("Extras: cover=${cover != null} subs=${subFile != null} chapters=${metaFile != null}")
 
             DownloadState.status = "Merging…"; DownloadState.progress = -1; notifyHolder("Merging…", -1)
@@ -358,7 +365,8 @@ object Engine {
             if (!ok || merged == null) { log("Merge failed"); return false }
             val mp4Used = merged.name.endsWith(".mp4")
 
-            val result = applyTrim(merged, work, if (mp4Used) "mp4" else "mkv", o, info, false, cover, mp4Used, notify)
+            val cut = if (removeMode) cutPass(merged, work, o, info, sbSegs, audios.size, subFile != null, cover, notify) else null
+            val result = cut ?: applyTrim(merged, work, if (mp4Used) "mp4" else "mkv", o, info, false, cover, mp4Used, notify)
             return saveTo(result, File(outDir, "$base." + (if (mp4Used) "mp4" else "mkv")))
         } finally {
             work.deleteRecursively()
@@ -615,16 +623,205 @@ object Engine {
         }
     }
 
-    private fun buildMeta(info: StreamInfo, work: File): File? {
+    private fun buildMeta(info: StreamInfo, work: File, mark: List<Seg> = emptyList()): File? {
+        class Ch(val s: Double, val e: Double, val t: String)
+        val dur = info.duration.toDouble()
         val segs = info.streamSegments
-        if (segs.isEmpty()) return null
-        val sb = StringBuilder(";FFMETADATA1\n")
+        val base = ArrayList<Ch>()
         for ((i, s) in segs.withIndex()) {
-            val st = s.startTimeSeconds * 1000L
-            val en = (if (i + 1 < segs.size) segs[i + 1].startTimeSeconds.toLong() else info.duration) * 1000L
-            if (en > st) sb.append("[CHAPTER]\nTIMEBASE=1/1000\nSTART=$st\nEND=$en\ntitle=${escMeta(s.title)}\n")
+            val st = s.startTimeSeconds.toDouble()
+            val en = if (i + 1 < segs.size) segs[i + 1].startTimeSeconds.toDouble() else dur
+            if (en > st) base.add(Ch(st, en, s.title))
         }
-        return File(work, "meta.txt").also { it.writeText(sb.toString()) }
+        var chapters: List<Ch> = base
+        if (mark.isNotEmpty() && dur > 0) {
+            val cuts = java.util.TreeSet<Double>()
+            cuts.add(0.0)
+            cuts.add(dur)
+            base.forEach { cuts.add(it.s); cuts.add(it.e) }
+            mark.forEach { cuts.add(it.start.coerceIn(0.0, dur)); cuts.add(it.end.coerceIn(0.0, dur)) }
+            val pts = cuts.toList()
+            val pieces = ArrayList<Ch>()
+            for (i in 0 until pts.size - 1) {
+                val a = pts[i]
+                val b = pts[i + 1]
+                if (b - a < 0.05) continue
+                val mid = (a + b) / 2
+                val hit = mark.firstOrNull { mid >= it.start && mid <= it.end }
+                val title = if (hit != null) "[SponsorBlock]: ${sbLabel(hit.category)}"
+                else base.firstOrNull { mid >= it.s && mid <= it.e }?.t ?: "Video"
+                val last = pieces.lastOrNull()
+                if (last != null && last.t == title) pieces[pieces.size - 1] = Ch(last.s, b, title)
+                else pieces.add(Ch(a, b, title))
+            }
+            chapters = pieces
+        }
+        if (chapters.isEmpty()) return null
+        val out = StringBuilder(";FFMETADATA1\n")
+        for (c in chapters) {
+            val st = (c.s * 1000).toLong()
+            val en = (c.e * 1000).toLong()
+            if (en > st) out.append("[CHAPTER]\nTIMEBASE=1/1000\nSTART=$st\nEND=$en\ntitle=${escMeta(c.t)}\n")
+        }
+        return File(work, "meta.txt").also { it.writeText(out.toString()) }
+    }
+
+    // ------------------------------------------------------------------ SponsorBlock
+
+    private class Seg(val start: Double, val end: Double, val category: String)
+
+    private fun sbLabel(cat: String): String = when (cat) {
+        "sponsor" -> "Sponsor"
+        "selfpromo" -> "Self promotion"
+        "interaction" -> "Interaction reminder"
+        "intro" -> "Intro"
+        "outro" -> "Outro"
+        "preview" -> "Preview / recap"
+        "music_offtopic" -> "Non-music section"
+        "filler" -> "Filler"
+        else -> cat
+    }
+
+    /** Looks segments up by the first 4 hex chars of the video id hash (the privacy-friendly SponsorBlock API). */
+    private fun fetchSponsorSegments(info: StreamInfo, cats: List<String>): List<Seg> {
+        if (cats.isEmpty()) return emptyList()
+        val id: String = info.id ?: return emptyList()
+        if (id.isEmpty()) return emptyList()
+        try {
+            val hash = MessageDigest.getInstance("SHA-256").digest(id.toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(4)
+            val catsJson = URLEncoder.encode(JSONArray(cats).toString(), "UTF-8")
+            val actions = URLEncoder.encode("[\"skip\"]", "UTF-8")
+            val url = "https://sponsor.ajay.app/api/skipSegments/$hash?categories=$catsJson&actionTypes=$actions"
+            val req = Request.Builder().url(url).header("User-Agent", Net.UA_WEB).build()
+            val body: String? = Net.client.newCall(req).execute().use { r ->
+                if (r.code == 404) null
+                else if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+                else r.body?.string()
+            }
+            if (body == null) { log("SponsorBlock: no segments for this video"); return emptyList() }
+            val out = ArrayList<Seg>()
+            val arr = JSONArray(body)
+            for (i in 0 until arr.length()) {
+                val v = arr.getJSONObject(i)
+                if (v.optString("videoID") != id) continue
+                val segs = v.optJSONArray("segments") ?: continue
+                for (j in 0 until segs.length()) {
+                    val s = segs.getJSONObject(j)
+                    val t = s.optJSONArray("segment") ?: continue
+                    if (t.length() < 2) continue
+                    out.add(Seg(t.getDouble(0), t.getDouble(1), s.optString("category", "sponsor")))
+                }
+            }
+            val sorted = out.sortedBy { it.start }
+            log("SponsorBlock: ${sorted.size} segment(s) found")
+            return sorted
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            log("SponsorBlock unavailable (${ex.message}) - continuing without")
+            return emptyList()
+        }
+    }
+
+    /**
+     * Removes the SponsorBlock segments (plus the start/skip-last trim) in ONE stream-copy pass.
+     * Stream copy can only cut on keyframes, so a cut may be off by a second or two.
+     * Returns null when there is nothing to cut or it failed (caller then does the normal trim).
+     */
+    private fun cutPass(
+        src: File, work: File, o: DlOptions, info: StreamInfo, sb: List<Seg>,
+        audioCount: Int, hasSub: Boolean, cover: Cover?, notify: (String, Int) -> Unit
+    ): File? {
+        if (sb.isEmpty()) return null
+        val dur = info.duration.toDouble()
+        if (dur <= 0) return null
+
+        val rem = ArrayList<Seg>()
+        sb.forEach { rem.add(Seg(it.start.coerceIn(0.0, dur), it.end.coerceIn(0.0, dur), it.category)) }
+        val trimStart = parseTime(o.startStr)
+        if (trimStart > 0) rem.add(Seg(0.0, trimStart.coerceAtMost(dur), "trim"))
+        if (o.skipSec > 0) rem.add(Seg(max(0.0, dur - o.skipSec), dur, "trim"))
+
+        val merged = ArrayList<Seg>()
+        for (s in rem.filter { it.end > it.start }.sortedBy { it.start }) {
+            val last = merged.lastOrNull()
+            if (last != null && s.start <= last.end) {
+                if (s.end > last.end) merged[merged.size - 1] = Seg(last.start, s.end, last.category)
+            } else merged.add(s)
+        }
+        if (merged.isEmpty()) return null
+
+        val keep = ArrayList<DoubleArray>()
+        var pos = 0.0
+        for (r in merged) {
+            if (r.start - pos >= 0.3) keep.add(doubleArrayOf(pos, r.start))
+            pos = max(pos, r.end)
+        }
+        if (dur - pos >= 0.3) keep.add(doubleArrayOf(pos, dur))
+        if (keep.isEmpty()) { log("Nothing would be left after cutting - skipping cuts"); return null }
+
+        log("Cutting out ${merged.size} part(s), ${fmtTime(merged.sumOf { it.end - it.start })} in total")
+        DownloadState.status = "Cutting…"; DownloadState.progress = -1; notify("Cutting…", -1)
+
+        val list = File(work, "cuts.txt")
+        list.writeText(buildString {
+            append("ffconcat version 1.0\n")
+            for (k in keep) append("file '${src.path}'\ninpoint ${secs(k[0])}\noutpoint ${secs(k[1])}\n")
+        })
+
+        // chapters moved onto the new (shorter) timeline
+        fun mapT(t: Double): Double {
+            var cum = 0.0
+            for (k in keep) {
+                if (t < k[0]) return cum
+                if (t <= k[1]) return cum + (t - k[0])
+                cum += k[1] - k[0]
+            }
+            return cum
+        }
+        val segs = info.streamSegments
+        val chapFile: File? = if (o.chapters && segs.isNotEmpty()) {
+            val out = StringBuilder(";FFMETADATA1\n")
+            for ((i, s) in segs.withIndex()) {
+                val cs = s.startTimeSeconds.toDouble()
+                val ce = if (i + 1 < segs.size) segs[i + 1].startTimeSeconds.toDouble() else dur
+                val ns = (mapT(cs) * 1000).toLong()
+                val ne = (mapT(ce) * 1000).toLong()
+                if (ne > ns) out.append("[CHAPTER]\nTIMEBASE=1/1000\nSTART=$ns\nEND=$ne\ntitle=${escMeta(s.title)}\n")
+            }
+            File(work, "chapters2.txt").also { it.writeText(out.toString()) }
+        } else null
+
+        val outFile = File(work, "cut.mkv")
+        fun attempt(extras: Boolean): Boolean {
+            outFile.delete()
+            val c = mutableListOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", list.path,
+                "-i", src.path
+            )
+            var idx = 2
+            var chapIdx = -1
+            if (extras && chapFile != null) { c += listOf("-f", "ffmetadata", "-i", chapFile.path); chapIdx = idx++ }
+            if (extras && cover != null) c += listOf("-attach", cover.file.path)
+            c += listOf("-map", "0:v:0", "-map", "0:a?")
+            if (extras && hasSub) c += listOf("-map", "0:s?")
+            c += listOf("-map_metadata", "1")
+            for (j in 0 until audioCount) c += listOf("-map_metadata:s:a:$j", "1:s:a:$j")
+            if (extras && hasSub) c += listOf("-map_metadata:s:s:0", "1:s:s:0")
+            c += listOf("-map_chapters", if (chapIdx >= 0) "$chapIdx" else "-1")
+            c += listOf("-c", "copy")
+            if (extras && cover != null) {
+                c += listOf("-metadata:s:t:0", "mimetype=${cover.mime}", "-metadata:s:t:0", "filename=cover.${cover.ext}")
+            }
+            c += outFile.path
+            return ffmpeg(c)
+        }
+        var ok = attempt(true)
+        if (!ok) { log("Retrying cut without extras…"); ok = attempt(false) }
+        if (!ok) { log("Cutting failed - saving without the SponsorBlock cuts"); return null }
+        return outFile
     }
 
     // ------------------------------------------------------------------ stream picking
