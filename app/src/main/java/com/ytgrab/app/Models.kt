@@ -44,7 +44,9 @@ class DlOptions(
     val titleOverride: String?,      // single video only
     val artistOverride: String?,     // single video only
     val startStr: String,
-    val skipSec: Int
+    val skipSec: Int,
+    val sbMode: String,              // "off", "remove", "mark"
+    val sbCategories: List<String>
 )
 
 /** number > 0 => file name gets a "01 - " prefix (playlist position). */
