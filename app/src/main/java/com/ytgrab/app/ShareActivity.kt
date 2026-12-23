@@ -22,9 +22,12 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -106,6 +109,8 @@ class ShareActivity : Activity() {
     private var cutSkip = ""
     private var pendingStart = false
     private var lastDefaultDir = ""
+    private var sbMode = "off"
+    private val sbCats = linkedSetOf("sponsor", "selfpromo", "interaction")
 
     private lateinit var thumbView: ImageView
     private lateinit var statusText: TextView
@@ -126,6 +131,7 @@ class ShareActivity : Activity() {
     private lateinit var chipAudio: TextView
     private lateinit var chipCut: TextView
     private lateinit var chipCookies: TextView
+    private lateinit var chipSponsor: TextView
     private lateinit var chipVideos: TextView
     private lateinit var urlInput: EditText
 
@@ -332,9 +338,10 @@ class ShareActivity : Activity() {
         chipAudio = actionChip("Audio") { pickAudioTracks() }
         chipCut = actionChip("Cut") { pickCut() }
         chipCookies = toggleChip("Cookies", true)
+        chipSponsor = actionChip("SponsorBlock") { pickSponsorBlock() }
         chipVideos = actionChip("Videos") { pickPlaylistVideos() }
         val flow = Flow(this, dp(8))
-        for (c in listOf(chipThumb, chipMeta, chipChapters, chipSubs, chipAudio, chipCut, chipCookies, chipVideos)) flow.addView(c)
+        for (c in listOf(chipThumb, chipMeta, chipChapters, chipSubs, chipAudio, chipCut, chipSponsor, chipCookies, chipVideos)) flow.addView(c)
         add(flow, 14)
 
         // --- link
@@ -377,6 +384,7 @@ class ShareActivity : Activity() {
         }
         chipSubs.visibility = if (audioMode) View.GONE else View.VISIBLE
         chipChapters.visibility = if (audioMode) View.GONE else View.VISIBLE
+        chipSponsor.visibility = if (audioMode) View.GONE else View.VISIBLE
         chipAudio.visibility = if (audioMode || p == null) View.GONE else View.VISIBLE
         chipVideos.visibility = if (p != null && p.info == null) View.VISIBLE else View.GONE
         updateChips()
@@ -394,6 +402,8 @@ class ShareActivity : Activity() {
         setChip(chipCut, cutOn)
         chipCut.text = if (cutOn) "Cut ✓" else "Cut"
         chipVideos.text = "Videos (${entryChecked.count { it }}/${entryChecked.size})"
+        setChip(chipSponsor, sbMode != "off")
+        chipSponsor.text = when (sbMode) { "remove" -> "SponsorBlock: remove"; "mark" -> "SponsorBlock: mark"; else -> "SponsorBlock" }
     }
 
     // ------------------------------------------------------------------ dialogs
@@ -445,6 +455,54 @@ class ShareActivity : Activity() {
             .setPositiveButton("OK") { _, _ ->
                 cutStart = s.text.toString().trim()
                 cutSkip = k.text.toString().trim()
+                updateChips()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pickSponsorBlock() {
+        val cats = linkedMapOf(
+            "sponsor" to "Sponsor",
+            "selfpromo" to "Self promotion",
+            "interaction" to "Interaction reminder (like, subscribe)",
+            "intro" to "Intro",
+            "outro" to "Outro / end cards",
+            "preview" to "Preview / recap",
+            "music_offtopic" to "Non-music section",
+            "filler" to "Filler / tangent"
+        )
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val rbOff = RadioButton(this).apply { text = "Off"; id = View.generateViewId() }
+        val rbRemove = RadioButton(this).apply { text = "Remove from the video"; id = View.generateViewId() }
+        val rbMark = RadioButton(this).apply { text = "Only mark as chapters"; id = View.generateViewId() }
+        val group = RadioGroup(this)
+        group.addView(rbOff)
+        group.addView(rbRemove)
+        group.addView(rbMark)
+        when (sbMode) {
+            "remove" -> rbRemove.isChecked = true
+            "mark" -> rbMark.isChecked = true
+            else -> rbOff.isChecked = true
+        }
+        box.addView(group)
+        val checks = ArrayList<Pair<String, CheckBox>>()
+        for ((key, label) in cats) {
+            val cb = CheckBox(this).apply { text = label; isChecked = key in sbCats }
+            box.addView(cb)
+            checks.add(key to cb)
+        }
+        val scroll = ScrollView(this).apply { addView(box) }
+        AlertDialog.Builder(this)
+            .setTitle("SponsorBlock")
+            .setView(scroll)
+            .setPositiveButton("OK") { _, _ ->
+                sbMode = if (rbRemove.isChecked) "remove" else if (rbMark.isChecked) "mark" else "off"
+                sbCats.clear()
+                checks.filter { it.second.isChecked }.forEach { sbCats.add(it.first) }
                 updateChips()
             }
             .setNegativeButton("Cancel", null)
@@ -632,7 +690,9 @@ class ShareActivity : Activity() {
             titleOverride = if (info != null) titleInput.text.toString().trim().ifEmpty { null } else null,
             artistOverride = if (info != null) authorInput.text.toString().trim().ifEmpty { null } else null,
             startStr = cutStart,
-            skipSec = Engine.parseTime(cutSkip).toInt()
+            skipSec = Engine.parseTime(cutSkip).toInt(),
+            sbMode = if (audioMode) "off" else sbMode,
+            sbCategories = sbCats.toList()
         )
 
         val outDir = dirInput.text.toString().trim().ifEmpty { defaultDir(p) }
