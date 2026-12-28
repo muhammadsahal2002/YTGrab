@@ -337,7 +337,7 @@ class ShareActivity : Activity() {
         chipSubs = toggleChip("Subtitles", true)
         chipAudio = actionChip("Audio") { pickAudioTracks() }
         chipCut = actionChip("Cut") { pickCut() }
-        chipCookies = toggleChip("Cookies", true)
+        chipCookies = toggleChip("Cookies", false)
         chipSponsor = actionChip("SponsorBlock") { pickSponsorBlock() }
         chipVideos = actionChip("Videos") { pickPlaylistVideos() }
         val flow = Flow(this, dp(8))
